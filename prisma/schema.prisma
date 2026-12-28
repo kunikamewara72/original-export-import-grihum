@@ -1,0 +1,39 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Inquiry {
+  id        String   @id @default(cuid())
+  type      String
+  name      String
+  email     String
+  payload   Json
+  createdAt DateTime @default(now())
+  status    String   @default("new")
+  @@index([type, createdAt])
+}
+
+model Job {
+  id          String   @id @default(cuid())
+  title       String
+  location    String
+  industry    String
+  experience  String
+  description String
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
+
+model Product {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  category    String
+  description String?
+  specifications Json?
+  active      Boolean  @default(true)
+  updatedAt   DateTime @updatedAt
+}
