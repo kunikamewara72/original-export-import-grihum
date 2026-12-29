@@ -63,6 +63,32 @@ async function askGateway(token: string, model: string, messages: ChatMessage[])
   return message ? { message } : { error: "I couldn't form a useful answer to that. Please try asking it another way." };
 }
 
+async function askNvidia(apiKey: string, model: string, messages: ChatMessage[]) {
+  const response = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "system", content: systemInstruction }, ...messages],
+      temperature: 0.55,
+      max_tokens: 768,
+      stream: false,
+    }),
+    signal: AbortSignal.timeout(30_000),
+    cache: "no-store",
+  });
+  if (!response.ok) return { error: response.status === 401 || response.status === 403
+    ? "NVIDIA rejected the API key. Check that NVIDIA_API_KEY is valid and enabled for this model."
+    : response.status === 429
+      ? "The NVIDIA assistant is busy right now. Please try again in a moment."
+      : response.status === 404 || response.status === 400
+        ? "The configured NVIDIA model was not found or is unavailable. Check NVIDIA_MODEL and your NVIDIA API access."
+        : "The NVIDIA AI service is temporarily unavailable. Please try again shortly." };
+  const data = await response.json();
+  const message = data.choices?.[0]?.message?.content?.trim();
+  return message ? { message } : { error: "I couldn't form a useful answer to that. Please try asking it another way." };
+}
+
 export async function POST(request: Request) {
   const input = await request.json().catch(() => null);
   const parsed = schema.safeParse(input);
@@ -71,10 +97,18 @@ export async function POST(request: Request) {
   }
 
   try {
+    const nvidiaKey = process.env.NVIDIA_API_KEY;
     const geminiKey = process.env.GEMINI_API_KEY;
     const gatewayToken = request.headers.get("x-vercel-oidc-token")
       || process.env.AI_GATEWAY_API_KEY
       || process.env.VERCEL_OIDC_TOKEN;
+
+    if (nvidiaKey) {
+      const result = await askNvidia(nvidiaKey, process.env.NVIDIA_MODEL || "nvidia/nemotron-3.5-lightning-30b-a3b", parsed.data.messages);
+      return result.message
+        ? NextResponse.json(result)
+        : NextResponse.json(result, { status: 502 });
+    }
 
     if (geminiKey) {
       const result = await askGemini(geminiKey, process.env.GEMINI_MODEL || "gemini-3.8-flash", parsed.data.messages);
