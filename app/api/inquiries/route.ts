@@ -5,21 +5,70 @@ import { prisma } from "@/lib/prisma";
 const schema = z.object({
   type: z.enum(["trade", "contact"]),
   name: z.string().trim().min(2).max(160),
-  email: z.string().email().max(240),
+  email: z.string().trim().email().max(240),
   website: z.string().optional(),
-  company: z.string().max(240).optional(),
-  phone: z.string().max(80).optional(),
+  company: z.string().trim().max(240).optional(),
+  phone: z.string().trim().max(80).optional(),
 }).passthrough();
 
 const hits = new Map<string, { count: number; at: number }>();
 
-function whatsappFallback(data: Record<string, unknown>) {
-  const number = (process.env.NEXT_PUBLIC_WHATSAPP_NUMBER || "918740072737").replace(/\D/g, "");
-  const details = Object.entries(data)
+function formatDetails(data: Record<string, unknown>) {
+  return Object.entries(data)
     .filter(([key, value]) => key !== "website" && key !== "type" && typeof value === "string" && value.trim())
-    .map(([key, value]) => `${key.replace(/([A-Z])/g, " $1").replace(/^./, (letter) => letter.toUpperCase())}: ${String(value).trim()}`);
-  const text = [`Hello Grihum Earthy Studio, I would like to make a ${data.type} enquiry.`, ...details].join("\n");
-  return `https://wa.me/${number}?${new URLSearchParams({ text }).toString()}`;
+    .map(([key, value]) => `${key.replace(/([A-Z])/g, " $1").replace(/^./, (letter) => letter.toUpperCase())}: ${String(value).trim()}`)
+    .join("\n");
+}
+
+function notificationText(data: Record<string, unknown>) {
+  return [`New ${data.type} enquiry from the Grihum website`, "", formatDetails(data)].join("\n");
+}
+
+async function sendEmail(data: Record<string, unknown>) {
+  const apiKey = process.env.RESEND_API_KEY;
+  const to = process.env.CONTACT_EMAIL;
+  const from = process.env.RESEND_FROM;
+  if (!apiKey || !to || !from) return { configured: false, sent: false };
+
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from,
+      to,
+      reply_to: String(data.email),
+      subject: `New ${data.type} enquiry — ${String(data.name)}`,
+      text: notificationText(data),
+    }),
+    signal: AbortSignal.timeout(12_000),
+  });
+  return { configured: true, sent: response.ok };
+}
+
+async function sendWhatsApp(data: Record<string, unknown>) {
+  const token = process.env.WHATSAPP_CLOUD_ACCESS_TOKEN;
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID;
+  const to = process.env.WHATSAPP_NOTIFY_TO?.replace(/\D/g, "");
+  const templateName = process.env.WHATSAPP_TEMPLATE_NAME;
+  if (!token || !phoneNumberId || !to || !templateName) return { configured: false, sent: false };
+
+  const version = process.env.WHATSAPP_GRAPH_API_VERSION || "v27.0";
+  const response = await fetch(`https://graph.facebook.com/${version}/${phoneNumberId}/messages`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      to,
+      type: "template",
+      template: {
+        name: templateName,
+        language: { code: process.env.WHATSAPP_TEMPLATE_LANGUAGE || "en_US" },
+        components: [{ type: "body", parameters: [{ type: "text", text: notificationText(data).slice(0, 900) }] }],
+      },
+    }),
+    signal: AbortSignal.timeout(12_000),
+  });
+  return { configured: true, sent: response.ok };
 }
 
 export async function POST(req: Request) {
@@ -29,35 +78,36 @@ export async function POST(req: Request) {
   if (previous && now - previous.at < 60_000 && previous.count >= 6) {
     return NextResponse.json({ error: "Please wait a moment before sending another enquiry." }, { status: 429 });
   }
-  hits.set(ip, previous && now - previous.at < 60_000 ? { count: previous.count + 1, at: previous.at } : { count: 1, at: now });
+  hits.set(ip, previous && now - previous.at < 60_000 ? { count: previous.count + 1, at: now } : { count: 1, at: now });
 
   try {
     const parsed = schema.safeParse(await req.json());
     if (!parsed.success) return NextResponse.json({ error: "Please check the required fields and try again." }, { status: 400 });
     if (parsed.data.website) return NextResponse.json({ ok: true });
 
-    const data = parsed.data;
-    if (!process.env.DATABASE_URL) {
-      return NextResponse.json({ ok: true, delivery: "whatsapp", whatsappUrl: whatsappFallback(data) });
+    const data = parsed.data as Record<string, unknown>;
+    if (process.env.DATABASE_URL) {
+      try {
+        await prisma.inquiry.create({
+          data: { type: String(data.type), name: String(data.name), email: String(data.email), payload: JSON.parse(JSON.stringify(data)) },
+        });
+      } catch {
+        // Notification delivery remains available when optional inquiry storage is offline.
+      }
     }
 
-    const inquiry = await prisma.inquiry.create({
-      data: { type: data.type, name: data.name, email: data.email, payload: JSON.parse(JSON.stringify(data)) },
-    });
-    if (process.env.RESEND_API_KEY && process.env.CONTACT_EMAIL) {
-      await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          from: process.env.RESEND_FROM || "Grihum Website <onboarding@resend.dev>",
-          to: process.env.CONTACT_EMAIL,
-          subject: `New ${data.type} enquiry — ${data.name}`,
-          text: JSON.stringify({ id: inquiry.id, ...data }, null, 2),
-        }),
-      });
-    }
-    return NextResponse.json({ ok: true, id: inquiry.id });
+    const [emailResult, whatsappResult] = await Promise.allSettled([sendEmail(data), sendWhatsApp(data)]);
+    const email = emailResult.status === "fulfilled" ? emailResult.value : { configured: true, sent: false };
+    const whatsapp = whatsappResult.status === "fulfilled" ? whatsappResult.value : { configured: true, sent: false };
+
+    const channels = { email: email.sent, whatsapp: whatsapp.sent };
+    if (email.sent && whatsapp.sent) return NextResponse.json({ ok: true, channels });
+
+    const missing = [!email.configured && "email", !whatsapp.configured && "WhatsApp"].filter(Boolean);
+    const failed = [email.configured && !email.sent && "email", whatsapp.configured && !whatsapp.sent && "WhatsApp"].filter(Boolean);
+    const details = missing.length ? `Notification setup is incomplete for ${missing.join(" and ")}.` : `We could not deliver the enquiry to ${failed.join(" and ")}.`;
+    return NextResponse.json({ ok: false, channels, error: `${details} You can use the direct contact options below.` }, { status: 503 });
   } catch {
-    return NextResponse.json({ error: "We couldn’t process your enquiry. Please try again shortly." }, { status: 500 });
+    return NextResponse.json({ ok: false, error: "We could not process your enquiry. Please use one of the direct contact options below." }, { status: 500 });
   }
 }
